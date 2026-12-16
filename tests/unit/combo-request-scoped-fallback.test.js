@@ -34,6 +34,7 @@ describe("combo fallback — request-scoped 4xx from a member", () => {
       cooldownMs: 0,
       requestScoped: true,
     });
+
   });
 
   it("advances to the next member instead of returning the 400", async () => {
@@ -104,6 +105,35 @@ describe("combo fallback — request-scoped 4xx from a member", () => {
     expect(result.status).toBe(400);
     const body = await result.json();
     expect(body.error.message).toBe("Request validation failed");
+    expect(handleSingleModel).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Claude Code combo rate limits", () => {
+  const limit = (id) => new Response(JSON.stringify({
+    type: "error", error: { type: "rate_limit_error", message: "rate limited" }, request_id: id,
+  }), { status: 429, headers: { "content-type": "application/json", "retry-after": "60" } });
+
+  it("preserves a member response only after all models fail with 429", async () => {
+    const handleSingleModel = vi.fn(async (_body, model) => limit(model));
+    const res = await handleComboChat({
+      body: {}, models: ["openai/a", "openai/b"], handleSingleModel,
+      log: silentLog, comboStrategy: "fallback", preserveRateLimitResponse: true,
+    });
+    expect(handleSingleModel).toHaveBeenCalledTimes(2);
+    expect(res.status).toBe(429);
+    expect((await res.json()).request_id).toBe("openai/b");
+    expect(res.headers.get("retry-after")).toBe("60");
+  });
+
+  it("still falls back to a successful model", async () => {
+    const handleSingleModel = vi.fn(async (_body, model) => model === "openai/a"
+      ? limit(model) : jsonResponse({ choices: [{ message: { content: "ok" } }] }));
+    const res = await handleComboChat({
+      body: {}, models: ["openai/a", "openai/b"], handleSingleModel,
+      log: silentLog, comboStrategy: "fallback", preserveRateLimitResponse: true,
+    });
+    expect(res.status).toBe(200);
     expect(handleSingleModel).toHaveBeenCalledTimes(2);
   });
 });

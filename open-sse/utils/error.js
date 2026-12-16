@@ -54,7 +54,7 @@ export async function writeStreamError(writer, statusCode, message) {
  * Parse upstream provider error response
  * @param {Response} response - Fetch response from provider
  * @param {object} [executor] - Optional executor with parseError() override for provider-specific parsing
- * @returns {Promise<{statusCode: number, message: string, resetsAtMs?: number}>}
+ * @returns {Promise<{statusCode: number, message: string, bodyText: string, resetsAtMs?: number}>}
  */
 export async function parseUpstreamError(response, executor = null) {
   let bodyText = "";
@@ -70,7 +70,7 @@ export async function parseUpstreamError(response, executor = null) {
       const parsed = executor.parseError(response, bodyText);
       if (parsed && typeof parsed === "object") {
         const msg = parsed.message || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
-        return { statusCode: parsed.status || response.status, message: msg, resetsAtMs: parsed.resetsAtMs };
+        return { statusCode: parsed.status || response.status, message: msg, bodyText, resetsAtMs: parsed.resetsAtMs };
       }
     } catch { /* fall through to default parsing */ }
   }
@@ -86,7 +86,21 @@ export async function parseUpstreamError(response, executor = null) {
   const messageStr = typeof message === "string" ? message : JSON.stringify(message);
   const finalMessage = messageStr || DEFAULT_ERROR_MESSAGES[response.status] || `Upstream error: ${response.status}`;
 
-  return { statusCode: response.status, message: finalMessage };
+  return { statusCode: response.status, message: finalMessage, bodyText };
+}
+
+/**
+ * Return an Anthropic-shaped rate limit when only a cached error is available.
+ */
+export function claudeRateLimitResponse(message, retryAfter = null, extraHeaders = null) {
+  const headers = { ...extraHeaders, "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" };
+  if (retryAfter) {
+    headers["retry-after"] = String(Math.max(Math.ceil((new Date(retryAfter).getTime() - Date.now()) / 1000), 1));
+  }
+  return new Response(JSON.stringify({
+    type: "error",
+    error: { type: "rate_limit_error", message },
+  }), { status: 429, headers });
 }
 
 /**

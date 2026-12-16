@@ -94,6 +94,7 @@ vi.mock("../../open-sse/handlers/chatCore/requestDetail.js", () => ({
 }));
 
 vi.mock("../../open-sse/utils/error.js", () => ({
+  claudeRateLimitResponse: vi.fn(),
   createErrorResult: vi.fn((status, message) => ({ success: false, status, error: message })),
   formatProviderError: vi.fn((error) => error.message),
   parseUpstreamError: vi.fn(),

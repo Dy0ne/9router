@@ -37,6 +37,38 @@ vi.mock("@/lib/usageDb.js", () => ({
 
 const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
 
+describe("Claude Code upstream rate limits", () => {
+  it.each([
+    ["claude-cli/2.0", "/v1/messages", true],
+    ["other-client", "/v1/messages", false],
+    ["claude-cli/2.0", "/v1/chat/completions", false],
+  ])("preserves the upstream 429 only for Claude Code messages (%s, %s)", async (ua, endpoint, expectedPassthrough) => {
+    const payload = { type: "error", error: { type: "rate_limit_error", message: "try later" }, request_id: "req-test" };
+    executeMock.mockResolvedValueOnce({
+      response: new Response(JSON.stringify(payload), {
+        status: 429, headers: { "retry-after": "120", "anthropic-ratelimit-unified-status": "rejected", "set-cookie": "private=value" },
+      }),
+      url: "https://example.test", headers: {},
+    });
+    const body = { model: "claude-opus-5-5", messages: [{ role: "user", content: "hello" }] };
+    const result = await handleChatCore({
+      body, modelInfo: { provider: "claude", model: "claude-opus-5-5" },
+      credentials: { apiKey: "test-key", providerSpecificData: {} },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      connectionId: "test-conn",
+      sourceFormatOverride: endpoint === "/v1/messages" ? "claude" : "openai",
+      clientRawRequest: { endpoint, body, headers: { "user-agent": ua } },
+    });
+    expect(result.status).toBe(429);
+    const responseBody = await result.response.json();
+    if (expectedPassthrough) expect(responseBody).toEqual(payload);
+    else expect(responseBody).not.toEqual(payload);
+    expect(result.response.headers.get("retry-after")).toBe("120");
+    expect(result.response.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
+    expect(result.response.headers.get("set-cookie")).toBeNull();
+  });
+});
+
 describe("handleChatCore Headroom diagnostics", () => {
   beforeEach(() => {
     vi.clearAllMocks();

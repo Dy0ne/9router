@@ -9,7 +9,7 @@ import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
-import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { claudeRateLimitResponse, createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
@@ -511,7 +511,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Provider returned error
   if (!providerResponse.ok) {
-    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
+    const { statusCode, message, bodyText, resetsAtMs } = await parseUpstreamError(providerResponse, executor)
       .finally(() => pending?.finish(true));
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
@@ -531,7 +531,26 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
-    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
+    const headers = upstreamResponseHeaders(providerResponse.headers);
+    const result = createErrorResult(statusCode, errMsg, resetsAtMs, headers);
+    if (clientTool === "claude" && sourceFormat === FORMATS.CLAUDE && statusCode === 429 && providerResponse.status === 429) {
+      let upstreamError;
+      try {
+        upstreamError = JSON.parse(bodyText);
+      } catch {
+        upstreamError = null;
+      }
+      if (upstreamError?.type === "error" && upstreamError.error?.type === "rate_limit_error") {
+        result.response = new Response(bodyText, {
+          status: 429,
+          headers: { ...headers, "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        });
+      } else {
+        const detail = typeof upstreamError?.error?.message === "string" ? upstreamError.error.message : message;
+        result.response = claudeRateLimitResponse(detail, null, headers);
+      }
+    }
+    return result;
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };

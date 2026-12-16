@@ -14,14 +14,14 @@ import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
-import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { claudeRateLimitResponse, errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
-import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
+import { detectFormatByEndpoint, FORMATS } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
@@ -41,6 +41,11 @@ function getClaudeCompactModel({ headers, endpoint }, body) {
   const requestClass = headers["x-claude-code-request-class"];
   if (requestClass && requestClass !== "compaction") return null;
   return model.trim();
+}
+
+function isClaudeCodeMessages(clientRawRequest, body) {
+  return detectClientTool(clientRawRequest?.headers, body) === "claude"
+    && detectFormatByEndpoint(clientRawRequest?.endpoint || "", body) === FORMATS.CLAUDE;
 }
 
 /**
@@ -177,6 +182,7 @@ export async function handleChat(request, clientRawRequest = null) {
       log,
       comboName: modelStr,
       comboStrategy,
+      preserveRateLimitResponse: isClaudeCodeMessages(clientRawRequest, body),
       comboStickyLimit,
       sessionId,
       smartPolicy: comboCfg.smartPolicy || "smart",
@@ -208,7 +214,8 @@ export async function handleChat(request, clientRawRequest = null) {
       ),
       log,
       comboName: modelStr,
-      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings),
+      preserveRateLimitResponse: isClaudeCodeMessages(clientRawRequest, body),
     });
   }
 
@@ -272,6 +279,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         log,
         comboName: modelStr,
         comboStrategy,
+        preserveRateLimitResponse: isClaudeCodeMessages(clientRawRequest, body),
         comboStickyLimit,
         sessionId: nestedSessionId,
         smartPolicy: comboCfg.smartPolicy || "smart",
@@ -303,6 +311,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  let lastResponse = null;
+  const claudeCodeMessages = isClaudeCodeMessages(clientRawRequest, body);
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
@@ -313,6 +323,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        if (claudeCodeMessages && Number(lastStatus || credentials.lastErrorCode) === 429) {
+          if (lastResponse) return lastResponse;
+          return claudeRateLimitResponse("All accounts are rate limited. Please try again later.", credentials.retryAfter);
+        }
         return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
       }
       if (excludeConnectionIds.size === 0) {
@@ -320,6 +334,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
       }
       log.warn("CHAT", "No more accounts available", { provider });
+      if (claudeCodeMessages && lastStatus === 429 && lastResponse) return lastResponse;
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
@@ -422,6 +437,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       lastError = result.error;
       lastStatus = result.status;
       lastHeaders = upstreamResponseHeaders(result.response?.headers);
+      lastResponse = result.status === 429 ? result.response : null;
       continue;
     }
 

@@ -12,6 +12,7 @@ const fx = vi.hoisted(() => ({
 const mocks = vi.hoisted(() => ({
   getProviderCredentials: vi.fn(),
   handleChatCore: vi.fn(),
+  markAccountUnavailable: vi.fn(),
 }));
 
 vi.mock("@/lib/localDb", () => ({
@@ -30,7 +31,7 @@ vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async (k) => f
 vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: vi.fn() }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: mocks.getProviderCredentials,
-  markAccountUnavailable: vi.fn(async () => ({ shouldFallback: false })),
+  markAccountUnavailable: mocks.markAccountUnavailable,
   clearAccountError: vi.fn(),
   extractApiKey: (request) => {
     const a = request.headers.get("Authorization");
@@ -89,6 +90,7 @@ beforeEach(() => {
     },
   };
   mocks.getProviderCredentials.mockResolvedValue(null);
+  mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: false });
   // model-a always fails upstream (500), so a combo of [model-a, model-b] only
   // succeeds by failing over to model-b.
   mocks.handleChatCore.mockImplementation(async ({ modelInfo }) => (modelInfo.model === "model-a"
@@ -151,6 +153,70 @@ describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handle
     );
     expect(res.status).toBe(403);
     expect(mocks.handleChatCore).not.toHaveBeenCalled();
+  });
+});
+
+describe("Claude Code rate limits", () => {
+  const retryAfter = "2099-01-01T00:00:00.000Z";
+  const upstreamBody = { type: "error", error: { type: "rate_limit_error", message: "rate limited" }, request_id: "req-test" };
+  const locked = { allRateLimited: true, retryAfter, retryAfterHuman: "reset later", lastError: "[429]: rate limited", lastErrorCode: 429 };
+  const request = (ua = "claude-cli/2.0", model = "openai/model-a", path = "/v1/messages") =>
+    handleChat(post(path, { model, messages: [{ role: "user", content: "hi" }] }, "sk-open", { "user-agent": ua }));
+
+  it("tries another account before returning the original 429 and headers", async () => {
+    mocks.getProviderCredentials
+      .mockResolvedValueOnce({ connectionId: "a", connectionName: "a" })
+      .mockResolvedValueOnce({ connectionId: "b", connectionName: "b" })
+      .mockResolvedValueOnce(locked);
+    mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: true });
+    mocks.handleChatCore.mockImplementation(async () => ({
+      success: false, status: 429, error: "rate limited",
+      response: new Response(JSON.stringify(upstreamBody), {
+        status: 429, headers: { "retry-after": "120", "anthropic-ratelimit-unified-status": "rejected" },
+      }),
+    }));
+
+    const res = await request();
+    expect(mocks.handleChatCore).toHaveBeenCalledTimes(2);
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual(upstreamBody);
+    expect(res.headers.get("retry-after")).toBe("120");
+  });
+
+  it("returns a Claude-shaped 429 with retry timing for a cached lock", async () => {
+    mocks.getProviderCredentials.mockResolvedValue(locked);
+    const res = await request();
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({
+      type: "error", error: { type: "rate_limit_error", message: "All accounts are rate limited. Please try again later." },
+    });
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(mocks.handleChatCore).not.toHaveBeenCalled();
+  });
+
+  it("uses a healthy fallback account instead of returning the first 429", async () => {
+    mocks.getProviderCredentials
+      .mockResolvedValueOnce({ connectionId: "a", connectionName: "a" })
+      .mockResolvedValueOnce({ connectionId: "b", connectionName: "b" });
+    mocks.markAccountUnavailable.mockResolvedValue({ shouldFallback: true });
+    mocks.handleChatCore
+      .mockResolvedValueOnce({
+        success: false, status: 429, error: "rate limited",
+        response: new Response(JSON.stringify(upstreamBody), { status: 429 }),
+      })
+      .mockResolvedValueOnce({ success: true, response: new Response("success") });
+    const res = await request();
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("success");
+    expect(mocks.handleChatCore).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the existing 503 for other clients and non-rate-limit locks", async () => {
+    mocks.getProviderCredentials.mockResolvedValue(locked);
+    expect((await request("other-client")).status).toBe(503);
+    expect((await request("claude-cli/2.0", "openai/model-a", "/v1/chat/completions")).status).toBe(503);
+    mocks.getProviderCredentials.mockResolvedValue({ ...locked, lastErrorCode: 503 });
+    expect((await request()).status).toBe(503);
   });
 });
 

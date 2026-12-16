@@ -350,6 +350,7 @@ export function isZeroContentResponse(data) {
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
+ * @param {boolean} [options.preserveRateLimitResponse=false] - Return a member's 429 after all members are rate limited
  * @returns {Promise<Response>}
  */
 export async function handleComboChat({
@@ -366,6 +367,7 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
+  preserveRateLimitResponse = false,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -468,6 +470,8 @@ export async function handleComboChat({
   let earliestRetryAfter = null;
   let lastStatus = null;
   let requestScopedResult = null;
+  let rateLimitResult = null;
+  let allRateLimited = true;
 
   for (let i = 0; i < rotatedModels.length; i++) {
     const modelStr = rotatedModels[i];
@@ -481,6 +485,7 @@ export async function handleComboChat({
       // otherwise be delivered as a successful empty answer with no failover.
       // Peek the stream for real content before committing to this candidate.
       if (result.ok) {
+        allRateLimited = false;
         let peeked = null;
         try {
           peeked = await peekComboResponse(result, log);
@@ -556,6 +561,8 @@ export async function handleComboChat({
       }
 
       // Extract error info from response
+      if (result.status === 429) rateLimitResult = result;
+      else allRateLimited = false;
       let errorText = result.statusText || "";
       let retryAfter = null;
       try {
@@ -623,6 +630,7 @@ export async function handleComboChat({
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      allRateLimited = false;
       // Catch unexpected exceptions to ensure fallback continues
       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
         clearStickyComboSession(comboName, sessionId);
@@ -642,6 +650,8 @@ export async function handleComboChat({
     log.warn("COMBO", `No model served the request; returning the first request-scoped failure (${requestScopedResult.status})`);
     return requestScopedResult;
   }
+
+  if (preserveRateLimitResponse && allRateLimited && rateLimitResult) return rateLimitResult;
 
   // All models failed
   // Use 503 (Service Unavailable) rather than 406 (Not Acceptable) — 406 implies
