@@ -60,7 +60,8 @@ export function createSSEStream(options = {}) {
     onStreamComplete = null,
     onTerminal = null,
     apiKey = null,
-    credentials = null
+    credentials = null,
+    preserveClaudeEvents = false
   } = options;
 
   let buffer = "";
@@ -157,6 +158,10 @@ export function createSSEStream(options = {}) {
       const text = decoder.decode(chunk, { stream: true });
       buffer += text;
       reqLogger?.appendProviderChunk?.(text);
+      if (preserveClaudeEvents) {
+        reqLogger?.appendConvertedChunk?.(text);
+        controller.enqueue(chunk);
+      }
 
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
@@ -268,6 +273,14 @@ export function createSSEStream(options = {}) {
               const delta = parsed.choices?.[0]?.delta;
               const content = delta?.content;
               const reasoning = delta?.reasoning_content;
+              if (preserveClaudeEvents && typeof parsed.delta?.text === "string") {
+                totalContentLength += parsed.delta.text.length;
+                accumulatedContent += parsed.delta.text;
+              }
+              if (preserveClaudeEvents && typeof parsed.delta?.thinking === "string") {
+                totalContentLength += parsed.delta.thinking.length;
+                accumulatedThinking += parsed.delta.thinking;
+              }
               if (content && typeof content === "string") {
                 totalContentLength += content.length;
                 accumulatedContent += content;
@@ -317,8 +330,10 @@ export function createSSEStream(options = {}) {
             }
           }
 
-          reqLogger?.appendConvertedChunk?.(output);
-          controller.enqueue(sharedEncoder.encode(output));
+          if (!preserveClaudeEvents) {
+            reqLogger?.appendConvertedChunk?.(output);
+            controller.enqueue(sharedEncoder.encode(output));
+          }
           // Responses clients (codex CLI) close on response.completed instead of [DONE]
           if (responsesTerminal) finalizeStream();
           continue;
@@ -493,6 +508,10 @@ export function createSSEStream(options = {}) {
         if (remaining) buffer += remaining;
 
         if (mode === STREAM_MODE.PASSTHROUGH) {
+          if (preserveClaudeEvents) {
+            finalizeStream();
+            return;
+          }
           // An unterminated trailing "data: [DONE]" is the upstream sentinel: don't
           // forward it raw (it would glue onto the properly framed one appended
           // below, #5592).
@@ -622,7 +641,7 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, onTerminal = null) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, onTerminal = null, preserveClaudeEvents = false) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
     provider,
@@ -633,6 +652,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
     body,
     onStreamComplete,
     onTerminal,
-    apiKey
+    apiKey,
+    preserveClaudeEvents
   });
 }

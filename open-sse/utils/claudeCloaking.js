@@ -217,7 +217,7 @@ export function isOfficialAnthropicBase(baseUrl) {
 }
 
 const ANTHROPIC_BETA_CLAUDE_CODE = "claude-code-20250219";
-const ANTHROPIC_BETA_OAUTH = "oauth-2025-04-20";
+export const ANTHROPIC_BETA_OAUTH = "oauth-2025-04-20";
 const ANTHROPIC_BETA_CONTEXT_1M = "context-1m-2025-08-07";
 const ANTHROPIC_BETA_INTERLEAVED_THINKING = "interleaved-thinking-2025-05-14";
 const ANTHROPIC_BETA_REDACT_THINKING = "redact-thinking-2026-02-12";
@@ -828,6 +828,7 @@ function rebuildClaudeUserId(body, credentials) {
   // Gateway-derived session keys are not UUIDs; map them to a stable UUID.
   const sessionId = UUID_PATTERN.test(resolved || "") ? resolved : deriveUuid(`claude-session:${resolved || randomUUID()}`);
   const identity = { device_id: deviceId, account_uuid: accountUuid, session_id: sessionId };
+  if (existing.fallback_check === 1) identity.fallback_check = 1;
   if (typeof existing.parent_session_id === "string" && UUID_PATTERN.test(existing.parent_session_id)) {
     identity.parent_session_id = existing.parent_session_id;
   }

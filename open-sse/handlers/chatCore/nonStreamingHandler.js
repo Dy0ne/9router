@@ -13,6 +13,7 @@ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { detectClientTool, isNativePassthrough } from "../../utils/clientDetector.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -282,8 +283,11 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
       });
   }
 
+  const clientTool = detectClientTool(clientRawRequest?.headers, body);
+  const preserveClaudeResponse = sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.CLAUDE
+    && body?.safeguards != null && isNativePassthrough(clientTool, provider) && !toolNameMap?.size;
   // Decloak tool_use names once on raw Claude body, before any translation (INPUT side)
-  responseBody = decloakToolNames(responseBody, toolNameMap);
+  if (!preserveClaudeResponse) responseBody = decloakToolNames(responseBody, toolNameMap);
 
   const usage = extractUsageFromResponse(responseBody);
   appendLog({ tokens: usage, status: "200 OK" });
@@ -322,7 +326,7 @@ async function readNonStreamingResponse({ providerResponse, provider, model, sou
     }
   }
 
-  if (translatedResponse?.usage) {
+  if (translatedResponse?.usage && !preserveClaudeResponse) {
     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 

@@ -1183,6 +1183,11 @@ Edit `~/.claude/config.json`:
 }
 ```
 
+For auto-mode server checks, route to a Claude model on an Anthropic-compatible
+upstream that supports them. After updating the gateway, restart Claude Code
+and check **Auto mode server** in `/status`. Translated non-Claude models cannot
+provide Anthropic's server-side checks.
+
 ### Codex CLI
 
 ```bash

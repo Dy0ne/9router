@@ -9,7 +9,8 @@ import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
-import { extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
+import { ANTHROPIC_BETA_OAUTH, extractClaudeSessionIdFromUserId, finalizeClaudeRequest, applyClaudeRequestHeaders, isOfficialAnthropicBase, needsClaudeIdentity, ensureClaudeAccountIdentity } from "../utils/claudeCloaking.js";
+import { detectClientTool } from "../utils/clientDetector.js";
 import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
 import { claudeTlsFetch, isClaudeTlsReady, isClaudeTlsCertError, disableClaudeTls } from "../services/claudeTlsClient.js";
 
@@ -271,10 +272,21 @@ export class DefaultExecutor extends BaseExecutor {
     // a node fronting Kimi or GLM answers on its own ids and never matches, so
     // gateways that would choke on unknown beta flags are left untouched.
     const clientBeta = credentials?.rawHeaders?.["anthropic-beta"];
+    const preserveSafeguardBeta = clientBeta && body?.safeguards != null
+      && detectClientTool(credentials?.rawHeaders, body) === "claude"
+      && (this.provider === "claude" || this.provider === "anthropic" || this.provider?.startsWith?.("anthropic-compatible-"));
     if (this.provider === "anthropic" && clientBeta) {
       headers["Anthropic-Beta"] = mergeAnthropicBeta(headers["Anthropic-Beta"], clientBeta);
     } else {
       applyClaudeRequestHeaders(headers, this.provider, model, body, credentials);
+    }
+    if (preserveSafeguardBeta) {
+      const token = credentials?.accessToken || credentials?.apiKey || "";
+      const needsOAuthBeta = token.includes("sk-ant-oat")
+        && !clientBeta.split(",").some(flag => flag.trim() === ANTHROPIC_BETA_OAUTH);
+      headers["Anthropic-Beta"] = needsOAuthBeta
+        ? mergeAnthropicBeta(clientBeta, ANTHROPIC_BETA_OAUTH)
+        : clientBeta;
     }
 
     // Claude OAuth: align x-claude-code-session-id with metadata.user_id.session_id if missing
@@ -301,18 +313,20 @@ export class DefaultExecutor extends BaseExecutor {
         delete headers["Anthropic-Dangerous-Direct-Browser-Access"];
         delete headers["x-app"];
         delete headers["X-App"];
-        // Strip claude-code-20250219 from Anthropic-Beta / anthropic-beta
-        for (const betaKey of ["anthropic-beta", "Anthropic-Beta"]) {
-          if (headers[betaKey]) {
-            const filtered = headers[betaKey]
-              .split(",")
-              .map(s => s.trim())
-              .filter(f => f && f !== "claude-code-20250219")
-              .join(",");
-            if (filtered) {
-              headers[betaKey] = filtered;
-            } else {
-              delete headers[betaKey];
+        if (!preserveSafeguardBeta) {
+          // Strip claude-code-20250219 from Anthropic-Beta / anthropic-beta
+          for (const betaKey of ["anthropic-beta", "Anthropic-Beta"]) {
+            if (headers[betaKey]) {
+              const filtered = headers[betaKey]
+                .split(",")
+                .map(s => s.trim())
+                .filter(f => f && f !== "claude-code-20250219")
+                .join(",");
+              if (filtered) {
+                headers[betaKey] = filtered;
+              } else {
+                delete headers[betaKey];
+              }
             }
           }
         }

@@ -42,6 +42,52 @@ describe("DefaultExecutor.buildHeaders() forwards client anthropic-beta", () => 
     const flags = betaFlags(executor.buildHeaders({ apiKey: "k", rawHeaders: { "anthropic-beta": "safeguards-2026-09-01" } }, true, undefined, "claude-sonnet-5"));
     expect(flags).toContain("safeguards-2026-09-01");
   });
+
+  it.each(["claude", "anthropic", "anthropic-compatible-custom"])("preserves the Claude Code safeguards beta on %s", (provider) => {
+    const executor = new DefaultExecutor(provider);
+    const beta = "claude-code-20250219, dangerous-tool-use-2026-09-03,unknown-future-beta";
+    const credentials = {
+      apiKey: "test-key",
+      rawHeaders: { "user-agent": "claude-cli/2.1.337", "anthropic-beta": beta },
+      providerSpecificData: { baseUrl: "https://gateway.example/v1" },
+    };
+    const headers = executor.buildHeaders(credentials, true, undefined, "claude-opus-5-5", { safeguards: [{ type: "dangerous_tool_use", classifier_context: {} }] });
+    expect(headers["Anthropic-Beta"]).toBe(beta);
+    expect(headers["x-api-key"]).toBe("test-key");
+  });
+
+  it("adds the OAuth beta when the upstream credential requires it", () => {
+    const executor = new DefaultExecutor("claude");
+    const credentials = {
+      accessToken: "sk-ant-oat-test",
+      rawHeaders: { "user-agent": "claude-cli/2.1.337", "anthropic-beta": "dangerous-tool-use-2026-09-03" },
+    };
+    const headers = executor.buildHeaders(credentials, true, undefined, "claude-opus-5-5", { safeguards: [{ type: "dangerous_tool_use", classifier_context: {} }] });
+    expect(betaFlags(headers)).toEqual(["dangerous-tool-use-2026-09-03", "oauth-2025-04-20"]);
+  });
+
+  it("preserves the classifier fallback marker while replacing OAuth account identity", () => {
+    const executor = new DefaultExecutor("claude");
+    const userId = JSON.stringify({
+      device_id: "client-device", account_uuid: "client-account",
+      session_id: "12345678-1234-4234-8234-123456789abc", fallback_check: 1,
+    });
+    const credentials = {
+      accessToken: "sk-ant-oat-test", connectionId: "test-connection",
+      rawHeaders: { "user-agent": "claude-cli/2.1.348", "anthropic-beta": "auto-mode-classifier-2026-07-16" },
+    };
+    const body = executor.transformRequest("claude-opus-5-5", {
+      model: "claude-opus-5-5", metadata: { user_id: userId },
+      messages: [{ role: "user", content: "hello" }],
+    }, false, credentials);
+    const identity = JSON.parse(body.metadata.user_id);
+    expect(identity.fallback_check).toBe(1);
+    expect(identity.session_id).toBe("12345678-1234-4234-8234-123456789abc");
+    expect(identity.device_id).not.toBe("client-device");
+    expect(identity.account_uuid).not.toBe("client-account");
+    expect(betaFlags(executor.buildHeaders(credentials, false, undefined, "claude-opus-5-5", body)))
+      .toContain("auto-mode-classifier-2026-07-16");
+  });
 });
 
 describe("upstream response header forwarding", () => {
