@@ -3,6 +3,7 @@
 // signatures, tool_result with images, audio. KNOWN BUG = it.fails (source file:line in comments).
 import { describe, it, expect } from "vitest";
 import "./registerAll.js";
+import { prepareChatGptRequest } from "../../open-sse/executors/chatgpt.js";
 import { translateRequest } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 
@@ -104,5 +105,27 @@ describe("Claude Code CLI context → OpenAI", () => {
       "commandcode"
     );
     expect(out.params.reasoning_effort).toBe("high");
+  });
+
+  it("sends Claude Code's effort as reasoning.effort to ChatGPT plan", () => {
+    const model = "gpt-6.2-sol";
+    const translated = translateRequest(
+      FORMATS.CLAUDE,
+      FORMATS.OPENAI_RESPONSES,
+      model,
+      {
+        messages: [{ role: "user", content: "hi" }],
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+      },
+      true,
+      null,
+      "chatgpt"
+    );
+    const request = prepareChatGptRequest(model, translated);
+
+    expect(request.input).toHaveLength(1);
+    expect(request.reasoning).toEqual({ effort: "high", summary: "auto" });
+    expect(request).not.toHaveProperty("reasoning_effort");
   });
 });
